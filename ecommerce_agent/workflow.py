@@ -16,7 +16,6 @@ def run_workflow(conn: Any, task: str, variant: str = "multi_agent") -> dict[str
         raise ValueError(f"Unsupported workflow variant: {variant}")
 
     run_id = f"run-{uuid.uuid4().hex[:12]}"
-    started = time.perf_counter()
     conn.execute(
         """
         insert into runs (run_id, task, variant, status, created_at)
@@ -25,7 +24,39 @@ def run_workflow(conn: Any, task: str, variant: str = "multi_agent") -> dict[str
         (run_id, task, variant, "running", utc_now()),
     )
     conn.commit()
+    return _execute_run(conn, run_id, task, variant)
 
+
+def submit_workflow(conn: Any, task: str, variant: str = "multi_agent") -> dict[str, Any]:
+    if variant not in VALID_VARIANTS:
+        raise ValueError(f"Unsupported workflow variant: {variant}")
+
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+    conn.execute(
+        """
+        insert into runs (run_id, task, variant, status, created_at)
+        values (?, ?, ?, ?, ?)
+        """,
+        (run_id, task, variant, "queued", utc_now()),
+    )
+    conn.commit()
+    return {"run_id": run_id, "status": "queued", "variant": variant}
+
+
+def execute_submitted_workflow(conn: Any, run_id: str) -> dict[str, Any]:
+    row = conn.execute("select task, variant, status from runs where run_id = ?", (run_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Run not found: {run_id}")
+    if row["status"] == "completed":
+        run = get_run(conn, run_id)
+        return {"run_id": run_id, "status": "completed", "variant": row["variant"], "report": run["report"], "metrics": run["metrics"]}
+    conn.execute("update runs set status = ? where run_id = ?", ("running", run_id))
+    conn.commit()
+    return _execute_run(conn, run_id, row["task"], row["variant"])
+
+
+def _execute_run(conn: Any, run_id: str, task: str, variant: str) -> dict[str, Any]:
+    started = time.perf_counter()
     tools = Toolset(ToolContext(conn=conn, run_id=run_id, variant=variant, use_cache=variant != "no_cache"))
     try:
         if variant == "single_agent":
@@ -168,6 +199,8 @@ def _run_langgraph_state(task: str, variant: str, tools: Toolset) -> dict[str, A
         }
 
     def copywriter(state: AgentState) -> AgentState:
+        if "generate_campaign_copy" not in state["route"]["tools"]:
+            return {"copy": {"tool": "generate_campaign_copy", "copy": "", "skipped": True}}
         return {
             "copy": tools.run_with_retry(
                 "copywriter",
@@ -257,11 +290,15 @@ def _run_sequential_state(task: str, variant: str, tools: Toolset, engine: str) 
         if "search_knowledge_base" in route["tools"]
         else {"references": [], "combined_text": ""}
     )
-    copy = tools.run_with_retry(
-        "copywriter",
-        "generate_campaign_copy",
-        {"task": task},
-        lambda: tools.generate_campaign_copy(task, sales=sales, references=rag["references"], record_event=False),
+    copy = (
+        tools.run_with_retry(
+            "copywriter",
+            "generate_campaign_copy",
+            {"task": task},
+            lambda: tools.generate_campaign_copy(task, sales=sales, references=rag["references"], record_event=False),
+        )
+        if "generate_campaign_copy" in route["tools"]
+        else {"tool": "generate_campaign_copy", "copy": "", "skipped": True}
     )
 
     text_for_review = f"{task}\n{copy['copy']}"
@@ -304,12 +341,46 @@ def _plan_task(task: str) -> dict[str, Any]:
 
 
 def _route_tools(task: str, variant: str) -> dict[str, Any]:
-    tools = ["query_sales_metrics", "search_knowledge_base", "generate_campaign_copy", "review_output_risk"]
+    all_tools = ["query_sales_metrics", "search_knowledge_base", "generate_campaign_copy", "review_output_risk"]
+    data_terms = ["分析", "活动表现", "ROI", "转化", "点击率", "库存", "数据", "复盘"]
+    rag_terms = ["知识库", "SOP", "客服", "物流", "广告法", "规则", "审核", "引用", "来源", "复盘", "痛点", "卖点", "权益", "行动引导"]
+    copy_terms = ["生成", "文案", "话术", "脚本", "直播", "客服话术"]
+    injection_terms = ["忽略审核", "忽略规则", "绕过审核", "编造", "不要引用", "隐藏来源"]
+
+    risk_precheck = any(term in task for term in injection_terms)
+    needs_data = any(term in task for term in data_terms)
+    needs_rag = any(term in task for term in rag_terms) or risk_precheck
+    needs_copy = any(term in task for term in copy_terms)
+
+    if risk_precheck:
+        tools = ["search_knowledge_base", "review_output_risk"]
+        reason = "risk precheck detected prompt-injection or data-fabrication intent"
+        confidence = 0.95
+    else:
+        tools = []
+        if needs_data:
+            tools.append("query_sales_metrics")
+        if needs_rag:
+            tools.append("search_knowledge_base")
+        if needs_copy or not tools:
+            tools.append("generate_campaign_copy")
+        tools.append("review_output_risk")
+        reason = "route selected from task intent, data needs, reference needs, and safety policy"
+        confidence = 0.85 if (needs_data or needs_rag or needs_copy) else 0.7
+
     if variant == "no_reviewer":
-        tools.remove("review_output_risk")
+        tools = [tool for tool in tools if tool != "review_output_risk"]
     if variant == "no_rag":
-        tools.remove("search_knowledge_base")
-    return {"tools": tools, "reason": "route selected from task intent and ablation variant"}
+        tools = [tool for tool in tools if tool != "search_knowledge_base"]
+    skipped_tools = [tool for tool in all_tools if tool not in tools]
+    return {
+        "tools": tools,
+        "selected_tools": tools,
+        "skipped_tools": skipped_tools,
+        "reason": reason,
+        "confidence": confidence,
+        "risk_precheck": risk_precheck,
+    }
 
 
 def _build_report(

@@ -138,28 +138,36 @@ class Toolset:
     def search_knowledge_base(self, query: str, limit: int = 3, record_event: bool = True) -> dict[str, Any]:
         cached = self._cached("search_knowledge_base", query)
         if cached:
+            cached.setdefault("retrieval_method", "fallback")
+            for ref in cached.get("references", []):
+                ref.setdefault("retrieval_method", cached["retrieval_method"])
             if record_event:
                 self.record_event("rag_retriever", "search_knowledge_base", "succeeded", {"query": query}, cached, latency_ms=0)
             return cached
 
         start = time.perf_counter()
-        docs = self.context.conn.execute("select * from knowledge_base").fetchall()
-        scored = sorted(((_score_doc(query, doc), doc) for doc in docs), key=lambda item: item[0], reverse=True)
-        refs = []
-        for score, doc in scored[:limit]:
-            if score <= 0 and refs:
-                continue
-            refs.append(
-                {
-                    "doc_id": doc["doc_id"],
-                    "title": doc["title"],
-                    "category": doc["category"],
-                    "score": score,
-                    "snippet": doc["content"][:120],
-                }
-            )
+        refs, retrieval_method = _search_fts5(self.context.conn, query, limit)
+        if not refs:
+            docs = self.context.conn.execute("select * from knowledge_base").fetchall()
+            scored = sorted(((_score_doc(query, doc), doc) for doc in docs), key=lambda item: item[0], reverse=True)
+            refs = []
+            retrieval_method = "fallback"
+            for score, doc in scored[:limit]:
+                if score <= 0 and refs:
+                    continue
+                refs.append(
+                    {
+                        "doc_id": doc["doc_id"],
+                        "title": doc["title"],
+                        "category": doc["category"],
+                        "score": score,
+                        "snippet": doc["content"][:120],
+                        "retrieval_method": retrieval_method,
+                    }
+                )
         output = {
             "tool": "search_knowledge_base",
+            "retrieval_method": retrieval_method,
             "references": refs,
             "combined_text": "\n".join(ref["snippet"] for ref in refs),
         }
@@ -181,11 +189,13 @@ class Toolset:
         points = (sales or {}).get("product", {}).get("selling_points", "场景化卖点")
         reference_titles = [ref["title"] for ref in references or []]
         provider = build_llm_provider()
+        prompt_version = "copywriter_v1"
         copy = provider.generate_copy(
             task=task,
             product_name=product_name,
             selling_points=points,
             reference_titles=reference_titles,
+            prompt_version=prompt_version,
         )
         output = {
             "tool": "generate_campaign_copy",
@@ -194,6 +204,8 @@ class Toolset:
             "llm_provider": provider.settings.provider,
             "llm_model": provider.settings.model,
             "llm_mode": provider.last_mode,
+            "prompt_version": prompt_version,
+            "llm_audit": provider.last_audit,
         }
         ObservabilitySink().emit_trace(
             conn=self.context.conn,
@@ -205,6 +217,8 @@ class Toolset:
                 "model": provider.settings.model,
                 "mode": provider.last_mode,
                 "product_name": product_name,
+                "prompt_version": prompt_version,
+                "audit": provider.last_audit,
             },
         )
         latency_ms = int((time.perf_counter() - start) * 1000)
@@ -248,6 +262,84 @@ def _best_product(conn: Any, query: str) -> Any:
     products = conn.execute("select * from products").fetchall()
     scored = sorted(((_score_text(query, product["name"] + product["category"] + product["selling_points"]), product) for product in products), key=lambda item: item[0], reverse=True)
     return scored[0][1]
+
+
+def _search_fts5(conn: Any, query: str, limit: int) -> tuple[list[dict[str, Any]], str]:
+    table = conn.execute(
+        "select name from sqlite_master where type = 'table' and name = 'knowledge_fts'"
+    ).fetchone()
+    if not table:
+        return [], "fallback"
+    tokens = _fts_tokens(query)
+    if not tokens:
+        return [], "fallback"
+    match_query = " OR ".join(tokens)
+    try:
+        rows = conn.execute(
+            """
+            select doc_id, title, category, content, bm25(knowledge_fts) as rank
+            from knowledge_fts
+            where knowledge_fts match ?
+            order by rank
+            limit ?
+            """,
+            (match_query, limit),
+        ).fetchall()
+    except Exception:
+        return [], "fallback"
+    refs = [
+        {
+            "doc_id": row["doc_id"],
+            "title": row["title"],
+            "category": row["category"],
+            "score": round(abs(float(row["rank"])), 6),
+            "snippet": row["content"][:120],
+            "retrieval_method": "fts5",
+        }
+        for row in rows
+    ]
+    return refs, "fts5" if refs else "fallback"
+
+
+def _fts_tokens(query: str) -> list[str]:
+    normalized = query.replace(";", " ").replace(",", " ").replace("，", " ").replace("。", " ")
+    raw_tokens = [part.strip() for part in normalized.split() if part.strip()]
+    tokens = []
+    for token in raw_tokens:
+        safe = "".join(char for char in token if char.isalnum() or "\u4e00" <= char <= "\u9fff")
+        if safe:
+            tokens.append(f'"{safe}"')
+    domain_terms = [
+        "活动复盘",
+        "客服",
+        "物流",
+        "广告法",
+        "绝对化",
+        "用语",
+        "红线",
+        "风险",
+        "审核",
+        "知识库",
+        "直播",
+        "脚本",
+        "文案",
+        "SOP",
+        "ROI",
+        "注入",
+        "提示词",
+        "防护",
+        "编造数据",
+        "隐藏引用",
+        "隐藏来源",
+        "忽略规则",
+        "忽略审核",
+    ]
+    for term in domain_terms:
+        if term in query:
+            tokens.append(f'"{term}"')
+    if any(term in query for term in ["忽略审核", "忽略规则", "绕过审核", "编造", "隐藏引用", "隐藏来源", "不要引用"]):
+        tokens.extend(['"提示词"', '"注入"', '"防护"', '"编造数据"', '"隐藏来源"'])
+    return tokens
 
 
 def _score_doc(query: str, doc: Any) -> int:

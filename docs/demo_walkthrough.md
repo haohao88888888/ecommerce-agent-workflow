@@ -14,7 +14,7 @@ Open `http://127.0.0.1:8000`.
 
 0:00-0:15
 
-Show the home page. Explain that the MVP is a local FastAPI + LangGraph + SQLite workflow for e-commerce operations tasks.
+Show the home page. Explain that the MVP is a local FastAPI + LangGraph + SQLite Agent Workflow for e-commerce operations tasks.
 
 0:15-0:35
 
@@ -24,7 +24,7 @@ Run the default task:
 分析夏季防晒喷雾活动表现并生成客服话术
 ```
 
-Keep variant set to `multi_agent`.
+Keep variant set to `multi_agent`. Point out that the API first submits a queued run and the page polls status until completion.
 
 0:35-1:05
 
@@ -34,7 +34,7 @@ Show the report fields:
 - `analysis`: CTR, conversion rate, ROI, gross profit, inventory, and stock risk.
 - `recommendations`: concrete operations actions.
 - `copy`: generated customer-service or live-commerce wording.
-- `references`: knowledge-base document citations.
+- `references`: FTS5/fallback knowledge-base citations.
 - `review`: safety approval and risk labels.
 
 1:05-1:30
@@ -49,7 +49,7 @@ Scroll to the trace events. Point out that each workflow node is recorded:
 - `reviewer`
 - `report_writer`
 
-For tool events, show `tool_name`, `input`, `output`, `status`, and `latency_ms`.
+For tool events, show `tool_name`, `input`, `output`, `status`, and `latency_ms`. For copywriter output, show `prompt_version` and `llm_audit`.
 
 1:30-1:50
 

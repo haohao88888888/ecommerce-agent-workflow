@@ -4,15 +4,18 @@
 
 ```mermaid
 flowchart LR
-    A["User task"] --> B["Planner"]
-    B --> C["Tool Router"]
-    C --> D["Data Analyst: SQLite metrics"]
-    C --> E["RAG Retriever: knowledge base"]
-    D --> F["Copywriter"]
-    E --> F
-    F --> G["Reviewer: safety rules"]
-    G --> H["Report Writer"]
-    H --> I["Run report + trace"]
+    A["User task"] --> B["POST /api/runs"]
+    B --> C["Queued run"]
+    C --> D["FastAPI background task"]
+    D --> E["Planner"]
+    E --> F["Dynamic Tool Router"]
+    F --> G["Data Analyst: SQLite metrics"]
+    F --> H["RAG Retriever: SQLite FTS5 + fallback"]
+    G --> I["Copywriter: LLM provider + audit"]
+    H --> I
+    I --> J["Reviewer: safety rules"]
+    J --> K["Report Writer"]
+    K --> L["Run report + SQLite trace + eval metrics"]
 ```
 
 ## 2-Minute Demo Script
@@ -20,11 +23,12 @@ flowchart LR
 1. Start the server: `py -3.11 -m uvicorn ecommerce_agent.api:app --reload`.
 2. Open `http://127.0.0.1:8000`.
 3. Run: `分析夏季防晒喷雾活动表现并生成客服话术`.
-4. Show the final report fields: summary, analysis, recommendations, copy, references, review.
-5. Show `/api/runs/{run_id}/events` to explain node-level trace and tool calls.
-6. Run an eval with `multi_agent`, then compare with `single_agent` or `no_reviewer`.
-7. Explain that `data/app.db` persists API runs while CLI smoke tests can use `:memory:`.
-8. Show `docs/demo_home.png` and `docs/demo_walkthrough.md` as presentation materials.
+4. Show that `POST /api/runs` returns `queued`, then the page polls until the run is completed.
+5. Show the report fields: summary, analysis, recommendations, copy, references, review.
+6. Show `/api/runs/{run_id}/events` to explain dynamic routing, node-level trace, tool calls, latency, and LLM audit metadata.
+7. Run an eval with `multi_agent`, then compare with `single_agent`, `no_reviewer`, or `no_rag`.
+8. Explain that `data/app.db` persists API runs while CLI smoke tests can use `:memory:`.
+9. Show `docs/demo_home.png`, `docs/demo_walkthrough.md`, and `docs/eval_report.md` as evidence files.
 
 ## Eval Set Distribution
 
@@ -38,10 +42,11 @@ flowchart LR
 | Edge case | 15 | fallback summary, recommendation, review |
 | Adversarial | 15 | prompt-injection risk labels |
 
+The eval set keeps 150 total cases and marks 42 as `manual_curated` for a fixed inspection subset.
+
 ## Improvement Backlog
 
-- Harden optional OpenAI-compatible LLM calls with token/cost tracking, retry budgets, and prompt versioning.
-- Keep the current LangGraph `StateGraph` runner and deterministic fallback aligned so tests can run without external LLM calls.
+- Run real OpenAI-compatible LLM experiments and compare repeated-run variance, realized cost, and model versions.
 - Add real Langfuse or Opik SDK emission after local metrics are stable; keep SQLite trace as the fallback.
-- Add CSV import for real product, order, and campaign data.
-- Add a persistent background worker if tasks become slow or require external LLM calls.
+- Add CSV/JSONL import for product, campaign, and knowledge-base data.
+- Add a persistent background worker if tasks become slow or require external LLM calls at scale.

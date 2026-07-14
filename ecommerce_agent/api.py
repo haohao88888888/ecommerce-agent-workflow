@@ -3,13 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from .db import connect_db, init_db, seed_demo_data
 from .evaluator import get_eval_run, run_evaluation, run_smoke_evaluation
-from .workflow import get_events, get_run, run_workflow
+from .workflow import execute_submitted_workflow, get_events, get_run, submit_workflow
 
 
 class RunRequest(BaseModel):
@@ -45,8 +45,10 @@ def create_app(conn: Any | None = None, db_path: str | Path | None = None) -> Fa
         return FileResponse(Path("docs") / "demo_home.png", media_type="image/png")
 
     @app.post("/api/runs")
-    def create_run(request: RunRequest) -> dict[str, Any]:
-        return run_workflow(app.state.conn, request.task, variant=request.variant)
+    def create_run(request: RunRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+        submitted = submit_workflow(app.state.conn, request.task, variant=request.variant)
+        background_tasks.add_task(execute_submitted_workflow, app.state.conn, submitted["run_id"])
+        return submitted
 
     @app.get("/api/runs/{run_id}")
     def read_run(run_id: str) -> dict[str, Any]:
@@ -127,9 +129,19 @@ async function runTask() {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({task: document.getElementById('task').value, variant: document.getElementById('variant').value})
   });
-  const run = await res.json();
-  const events = await fetch(`/api/runs/${run.run_id}/events`).then(r => r.json());
+  const submitted = await res.json();
+  document.getElementById('output').textContent = JSON.stringify({submitted}, null, 2);
+  let run = submitted;
+  for (let i = 0; i < 20; i++) {
+    await sleep(300);
+    run = await fetch(`/api/runs/${submitted.run_id}`).then(r => r.json());
+    if (run.status === 'completed' || run.status === 'failed') break;
+  }
+  const events = await fetch(`/api/runs/${submitted.run_id}/events`).then(r => r.json());
   document.getElementById('output').textContent = JSON.stringify({run, events}, null, 2);
+}
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 async function runEval() {
   const res = await fetch('/api/evals/run', {

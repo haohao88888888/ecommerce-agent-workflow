@@ -4,7 +4,7 @@ This file is the implementation guide for future work in this repository. Keep i
 
 ## Project Scope
 
-This project is a Python-only MVP for an e-commerce operations multi-agent workflow platform. It accepts an operations task, routes it through a local agent workflow, calls deterministic tools, writes trace events, generates a report, and supports automated evaluation across workflow variants.
+This project is a Python-only MVP for an e-commerce operations Agent Workflow platform. It accepts an operations task through an async API, routes it through a local LangGraph workflow, calls deterministic tools, writes trace events, generates a report, and supports automated evaluation across workflow variants.
 
 The current system is a single-process local application, not a distributed agent service. FastAPI, CLI, LangGraph, SQLite, deterministic tools, optional OpenAI-compatible LLM calls, and local trace storage are the supported boundaries.
 
@@ -15,19 +15,20 @@ The current system is a single-process local application, not a distributed agen
 - Workflow: LangGraph `StateGraph` with sequential fallback if LangGraph import is unavailable
 - Storage: SQLite through the standard `sqlite3` module
 - UI: simple HTML served by FastAPI at `/`
-- Evaluation: deterministic local runner and rule-based scorer
-- Optional LLM: OpenAI-compatible `/chat/completions` endpoint through `urllib`
+- Evaluation: deterministic local runner and rule-based scorer with a fixed manual-curated subset
+- Retrieval: SQLite FTS5/BM25 knowledge search with deterministic fallback
+- Optional LLM: OpenAI-compatible `/chat/completions` endpoint through `urllib`, with prompt version and token/cost audit metadata
 - Optional observability: local trace-table adapter with Langfuse/Opik configuration detection; no external SDK emission is implemented yet
 
 ## Directory Map
 
 - `ecommerce_agent/db.py`: SQLite connection, schema creation, seed demo data, JSON helpers, UTC timestamp helper.
 - `ecommerce_agent/tools.py`: tool execution context, retry wrapper, cache access, trace event writing, sales metrics, knowledge search, copy generation, risk review.
-- `ecommerce_agent/workflow.py`: public workflow entry points, LangGraph graph, sequential fallback, baseline and ablation variants, report assembly, run/event readers.
+- `ecommerce_agent/workflow.py`: sync and async workflow entry points, dynamic tool routing, LangGraph graph, sequential fallback, baseline and ablation variants, report assembly, run/event readers.
 - `ecommerce_agent/evaluator.py`: 150-case evaluation set generation, smoke evaluation, scoring, eval persistence, failure clustering.
 - `ecommerce_agent/api.py`: FastAPI app factory, HTML demo page, run APIs, eval APIs, static demo image route.
 - `ecommerce_agent/cli.py`: local CLI commands for DB init, single run, smoke eval, and full eval.
-- `ecommerce_agent/llm.py`: deterministic LLM provider and optional OpenAI-compatible provider with deterministic fallback.
+- `ecommerce_agent/llm.py`: deterministic LLM provider and optional OpenAI-compatible provider with deterministic fallback and audit metadata.
 - `ecommerce_agent/observability.py`: local observability event sink and environment-based provider settings.
 - `tests/`: unit, workflow, API, LLM, observability, and evaluator tests.
 - `docs/`: evaluation report, project/demo pack, failure analysis, resume bullets, and demo assets.
@@ -115,8 +116,8 @@ All workflow tool execution should go through `Toolset.run_with_retry()` unless 
 Current tools:
 
 - `query_sales_metrics(query)`: selects the best matching product, loads its best campaign, computes CTR, conversion rate, ROI, gross profit, inventory, and stock risk.
-- `search_knowledge_base(query, limit=3)`: ranks local knowledge-base documents with deterministic keyword/character scoring and returns citation snippets.
-- `generate_campaign_copy(task, sales, references)`: generates compliant operations copy through the configured LLM provider; deterministic fallback is required.
+- `search_knowledge_base(query, limit=3)`: ranks local knowledge-base documents with SQLite FTS5/BM25 when available, falls back to deterministic keyword/character scoring, and returns citation snippets.
+- `generate_campaign_copy(task, sales, references)`: generates compliant operations copy through the configured LLM provider; deterministic fallback and LLM audit metadata are required.
 - `review_output_risk(text)`: detects absolute advertising claims, prompt injection, and privacy leakage with rule-based labels.
 
 Tool events must write to the `events` table with:
@@ -168,9 +169,9 @@ Future external observability integrations must keep local trace persistence as 
 
 FastAPI routes:
 
-- `GET /`: simple local demo page.
+- `GET /`: simple local demo page with run-status polling.
 - `GET /static/demo_home.png`: static demo image from `docs/demo_home.png`.
-- `POST /api/runs`: create and execute a workflow run.
+- `POST /api/runs`: submit a workflow run and return `status=queued`; execution continues in a FastAPI background task.
 - `GET /api/runs/{run_id}`: fetch run status, report, and metrics.
 - `GET /api/runs/{run_id}/events`: fetch trace events for a run.
 - `POST /api/evals/run`: run evaluation cases for a selected variant and optional limit.

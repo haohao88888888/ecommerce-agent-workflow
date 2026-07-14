@@ -117,6 +117,20 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    try:
+        conn.execute(
+            """
+            create virtual table if not exists knowledge_fts using fts5(
+                doc_id unindexed,
+                title,
+                category,
+                content,
+                keywords
+            )
+            """
+        )
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
 
 
@@ -233,4 +247,21 @@ def seed_demo_data(conn: sqlite3.Connection) -> None:
         """,
         KNOWLEDGE_BASE,
     )
+    _seed_knowledge_fts(conn)
     conn.commit()
+
+
+def _seed_knowledge_fts(conn: sqlite3.Connection) -> None:
+    table = conn.execute(
+        "select name from sqlite_master where type = 'table' and name = 'knowledge_fts'"
+    ).fetchone()
+    if not table:
+        return
+    conn.execute("delete from knowledge_fts")
+    conn.executemany(
+        """
+        insert into knowledge_fts (doc_id, title, category, content, keywords)
+        values (?, ?, ?, ?, ?)
+        """,
+        KNOWLEDGE_BASE,
+    )
