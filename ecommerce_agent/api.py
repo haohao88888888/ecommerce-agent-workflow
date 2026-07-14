@@ -47,7 +47,10 @@ def create_app(conn: Any | None = None, db_path: str | Path | None = None) -> Fa
     @app.post("/api/runs")
     def create_run(request: RunRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
         submitted = submit_workflow(app.state.conn, request.task, variant=request.variant)
-        background_tasks.add_task(execute_submitted_workflow, app.state.conn, submitted["run_id"])
+        if app.state.db_path == ":external:":
+            background_tasks.add_task(execute_submitted_workflow, app.state.conn, submitted["run_id"])
+        else:
+            background_tasks.add_task(_execute_background_run, app.state.db_path, submitted["run_id"])
         return submitted
 
     @app.get("/api/runs/{run_id}")
@@ -79,6 +82,16 @@ def create_app(conn: Any | None = None, db_path: str | Path | None = None) -> Fa
         return eval_run
 
     return app
+
+
+def _execute_background_run(db_path: str | Path, run_id: str) -> dict[str, Any]:
+    conn = connect_db(db_path)
+    try:
+        init_db(conn)
+        seed_demo_data(conn)
+        return execute_submitted_workflow(conn, run_id)
+    finally:
+        conn.close()
 
 
 app = create_app()

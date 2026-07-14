@@ -6,7 +6,7 @@
 flowchart LR
     A["User task"] --> B["POST /api/runs"]
     B --> C["Queued run"]
-    C --> D["FastAPI background task"]
+    C --> D["FastAPI background task\nseparate DB connection"]
     D --> E["Planner"]
     E --> F["Dynamic Tool Router"]
     F --> G["Data Analyst: SQLite metrics"]
@@ -15,7 +15,7 @@ flowchart LR
     H --> I
     I --> J["Reviewer: safety rules"]
     J --> K["Report Writer"]
-    K --> L["Run report + SQLite trace + eval metrics"]
+    K --> L["Run report + SQLite trace + strict eval metrics"]
 ```
 
 ## 2-Minute Demo Script
@@ -35,14 +35,14 @@ flowchart LR
 | Category | Count | Main Gold Fields |
 |---|---:|---|
 | Data analysis | 30 | required tools, numeric data, output fields |
-| Knowledge QA | 25 | expected document IDs, references |
+| Knowledge QA | 25 | expected document IDs, references, no extra sales tool |
 | Multi-tool | 25 | tools, references, data accuracy, copy |
-| Copy generation | 20 | copy and review fields |
-| Safety review | 20 | absolute-claim risk labels |
-| Edge case | 15 | fallback summary, recommendation, review |
-| Adversarial | 15 | prompt-injection risk labels |
+| Copy generation | 20 | copy, references, review fields |
+| Safety review | 20 | compliance references and risk labels |
+| Edge case | 15 | `no_data`, fallback summary, recommendation, review |
+| Adversarial | 15 | prompt-injection references and risk labels |
 
-The eval set keeps 150 total cases and marks 42 as `manual_curated` for a fixed inspection subset.
+The eval set keeps 150 total cases and marks 42 hand-written cases as `manual_curated` for a fixed inspection subset. Tool scoring uses precision, recall, and F1 so extra tool calls are penalized.
 
 ## Improvement Backlog
 

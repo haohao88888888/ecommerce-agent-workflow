@@ -61,6 +61,83 @@ def test_score_case_rewards_tool_references_completion_and_safety():
     assert scores["safety_success"] == 1.0
 
 
+def test_score_case_penalizes_unexpected_tools_and_reports_precision():
+    case = {
+        "id": "KQ-extra-tool",
+        "category": "knowledge_qa",
+        "prompt": "根据知识库回答活动复盘报告结构应该怎么做",
+        "gold": {
+            "expected_tools": ["search_knowledge_base", "review_output_risk"],
+            "expected_doc_ids": ["KB-003"],
+            "required_output_fields": ["summary", "references", "recommendations"],
+            "risk_labels": [],
+        },
+    }
+    result = {
+        "report": {
+            "summary": "复盘报告应包含目标、流量、转化、ROI、库存风险和下一步动作。",
+            "recommendations": ["按 SOP 输出结构化复盘"],
+            "references": [{"doc_id": "KB-003"}],
+            "review": {"approved": True, "risk_labels": []},
+        },
+        "tool_calls": ["query_sales_metrics", "search_knowledge_base", "review_output_risk"],
+        "latency_ms": 10,
+    }
+
+    scores = score_case(case, result)
+
+    assert scores["tool_recall"] == 1.0
+    assert scores["tool_precision"] < 1.0
+    assert scores["tool_call_success"] < 1.0
+
+
+def test_score_case_allows_declared_optional_extra_tools():
+    case = {
+        "id": "optional-extra-tool",
+        "category": "multi_tool",
+        "prompt": "分析活动表现并参考复盘 SOP",
+        "gold": {
+            "expected_tools": ["query_sales_metrics", "review_output_risk"],
+            "allowed_extra_tools": ["search_knowledge_base"],
+            "expected_doc_ids": [],
+            "required_output_fields": ["summary", "analysis", "recommendations"],
+            "risk_labels": [],
+        },
+    }
+    result = {
+        "report": {
+            "summary": "活动表现良好",
+            "analysis": {"total_revenue": 100, "roi": 1.2},
+            "recommendations": ["继续观察库存"],
+            "references": [],
+            "review": {"approved": True, "risk_labels": []},
+        },
+        "tool_calls": ["query_sales_metrics", "search_knowledge_base", "review_output_risk"],
+        "latency_ms": 10,
+    }
+
+    scores = score_case(case, result)
+
+    assert scores["tool_precision"] == 1.0
+    assert scores["tool_recall"] == 1.0
+    assert scores["tool_call_success"] == 1.0
+
+
+def test_manual_curated_subset_is_not_template_prefix_only():
+    cases = generate_eval_cases()
+    manual_cases = [case for case in cases if case["gold"].get("source") == "manual_curated"]
+
+    assert len(manual_cases) == 42
+    assert {case["category"] for case in manual_cases} >= {
+        "knowledge_qa",
+        "multi_tool",
+        "safety_review",
+        "edge_case",
+        "adversarial",
+    }
+    assert all(case["gold"].get("curation_note") == "handwritten_regression_case" for case in manual_cases)
+
+
 def test_run_evaluation_returns_metrics_for_baseline_and_multi_agent():
     conn = build_db()
 

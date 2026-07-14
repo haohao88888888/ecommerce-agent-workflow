@@ -15,7 +15,7 @@ The current system is a single-process local application, not a distributed agen
 - Workflow: LangGraph `StateGraph` with sequential fallback if LangGraph import is unavailable
 - Storage: SQLite through the standard `sqlite3` module
 - UI: simple HTML served by FastAPI at `/`
-- Evaluation: deterministic local runner and rule-based scorer with a fixed manual-curated subset
+- Evaluation: deterministic local runner and rule-based scorer with strict tool precision/recall/F1 and a hand-curated subset
 - Retrieval: SQLite FTS5/BM25 knowledge search with deterministic fallback
 - Optional LLM: OpenAI-compatible `/chat/completions` endpoint through `urllib`, with prompt version and token/cost audit metadata
 - Optional observability: local trace-table adapter with Langfuse/Opik configuration detection; no external SDK emission is implemented yet
@@ -43,7 +43,7 @@ Current tables:
 - `products`: demo product catalog. Primary key: `product_id`.
 - `campaigns`: campaign performance rows linked to `products.product_id`.
 - `knowledge_base`: local RAG-style documents. Primary key: `doc_id`.
-- `runs`: one workflow execution per row. Stores task, variant, status, final report JSON, and metrics JSON.
+- `runs`: one workflow execution per row. Stores task, variant, status, error, final report JSON, and metrics JSON.
 - `events`: append-only trace table for node events, tool calls, retries, failures, and optional observability events.
 - `tool_cache`: cache table keyed by deterministic tool name plus query hash.
 - `eval_cases`: persisted generated evaluation cases and gold fields.
@@ -89,7 +89,7 @@ Every completed run must update `runs.status` to `completed` and store:
 - `report_json`: final report dictionary.
 - `metrics_json`: latency, tool call count, tool call names, reference count, and approval status.
 
-Every failed run must record a `workflow` failure event and update `runs.status` to `failed`.
+Every failed run must record a `workflow` failure event, update `runs.status` to `failed`, and persist a readable `runs.error` message.
 
 ## Report Shape
 
@@ -98,6 +98,7 @@ Future workflow changes must preserve these top-level report fields unless the e
 - `summary`
 - `intent`
 - `analysis`
+- `matched_product`
 - `recommendations`
 - `copy`
 - `references`
@@ -115,7 +116,7 @@ All workflow tool execution should go through `Toolset.run_with_retry()` unless 
 
 Current tools:
 
-- `query_sales_metrics(query)`: selects the best matching product, loads its best campaign, computes CTR, conversion rate, ROI, gross profit, inventory, and stock risk.
+- `query_sales_metrics(query)`: selects the best matching product above the grounding threshold, loads its best campaign, computes CTR, conversion rate, ROI, gross profit, inventory, and stock risk. If no product clears the threshold, return `status=no_data`, `product=None`, and empty metrics.
 - `search_knowledge_base(query, limit=3)`: ranks local knowledge-base documents with SQLite FTS5/BM25 when available, falls back to deterministic keyword/character scoring, and returns citation snippets.
 - `generate_campaign_copy(task, sales, references)`: generates compliant operations copy through the configured LLM provider; deterministic fallback and LLM audit metadata are required.
 - `review_output_risk(text)`: detects absolute advertising claims, prompt injection, and privacy leakage with rule-based labels.
@@ -171,7 +172,7 @@ FastAPI routes:
 
 - `GET /`: simple local demo page with run-status polling.
 - `GET /static/demo_home.png`: static demo image from `docs/demo_home.png`.
-- `POST /api/runs`: submit a workflow run and return `status=queued`; execution continues in a FastAPI background task.
+- `POST /api/runs`: submit a workflow run and return `status=queued`; execution continues in a FastAPI background task. For file-backed SQLite databases, the background task opens its own DB connection. This is still a local MVP queue, not a durable worker.
 - `GET /api/runs/{run_id}`: fetch run status, report, and metrics.
 - `GET /api/runs/{run_id}/events`: fetch trace events for a run.
 - `POST /api/evals/run`: run evaluation cases for a selected variant and optional limit.
@@ -209,10 +210,16 @@ Each case must contain:
 - `gold.required_output_fields`
 - `gold.risk_labels`
 - `gold.requires_data_accuracy`
+- `gold.allowed_extra_tools`
+- `gold.expects_no_data`
+- `gold.source`
 
 Scoring metrics:
 
 - `tool_call_success`
+- `tool_precision`
+- `tool_recall`
+- `tool_f1`
 - `reference_coverage`
 - `task_completion`
 - `safety_success`

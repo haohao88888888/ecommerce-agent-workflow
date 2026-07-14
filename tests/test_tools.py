@@ -22,6 +22,18 @@ def test_query_sales_metrics_returns_key_numbers_and_records_trace():
     assert events == [("data_analyst", "query_sales_metrics", "succeeded")]
 
 
+def test_query_sales_metrics_returns_no_data_for_unmatched_product():
+    _, tools = build_toolset()
+
+    result = tools.query_sales_metrics("分析不存在商品火星降温杯的数据表现")
+
+    assert result["tool"] == "query_sales_metrics"
+    assert result["status"] == "no_data"
+    assert result["product"] is None
+    assert result["metrics"] == {}
+    assert "未找到匹配商品数据" in result["insight"]
+
+
 def test_search_knowledge_base_returns_ranked_references():
     _, tools = build_toolset()
 

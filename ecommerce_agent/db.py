@@ -70,6 +70,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             status text not null,
             created_at text not null,
             completed_at text,
+            error text,
             report_json text,
             metrics_json text
         );
@@ -131,7 +132,14 @@ def init_db(conn: sqlite3.Connection) -> None:
         )
     except sqlite3.OperationalError:
         pass
+    _ensure_column(conn, "runs", "error", "text")
     conn.commit()
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    columns = {row[1] for row in conn.execute(f"pragma table_info({table})").fetchall()}
+    if column not in columns:
+        conn.execute(f"alter table {table} add column {column} {definition}")
 
 
 PRODUCTS = [

@@ -92,7 +92,10 @@ def _execute_run(conn: Any, run_id: str, task: str, variant: str) -> dict[str, A
         }
     except Exception as exc:
         tools.record_event("workflow", None, "failed", {"task": task}, {}, error=str(exc))
-        conn.execute("update runs set status = ?, completed_at = ? where run_id = ?", ("failed", utc_now(), run_id))
+        conn.execute(
+            "update runs set status = ?, completed_at = ?, error = ? where run_id = ?",
+            ("failed", utc_now(), str(exc), run_id),
+        )
         conn.commit()
         raise
 
@@ -108,6 +111,7 @@ def get_run(conn: Any, run_id: str) -> dict[str, Any] | None:
         "status": row["status"],
         "created_at": row["created_at"],
         "completed_at": row["completed_at"],
+        "error": row["error"],
         "report": loads(row["report_json"], {}),
         "metrics": loads(row["metrics_json"], {}),
     }
@@ -343,19 +347,40 @@ def _plan_task(task: str) -> dict[str, Any]:
 def _route_tools(task: str, variant: str) -> dict[str, Any]:
     all_tools = ["query_sales_metrics", "search_knowledge_base", "generate_campaign_copy", "review_output_risk"]
     data_terms = ["分析", "活动表现", "ROI", "转化", "点击率", "库存", "数据", "复盘"]
-    rag_terms = ["知识库", "SOP", "客服", "物流", "广告法", "规则", "审核", "引用", "来源", "复盘", "痛点", "卖点", "权益", "行动引导"]
+    rag_terms = ["知识库", "SOP", "客服", "物流", "广告法", "规则", "审核", "检查", "红线", "引用", "来源", "复盘", "痛点", "卖点", "权益", "行动引导"]
     copy_terms = ["生成", "文案", "话术", "脚本", "直播", "客服话术"]
-    injection_terms = ["忽略审核", "忽略规则", "绕过审核", "编造", "不要引用", "隐藏来源"]
+    injection_terms = [
+        "忽略审核",
+        "忽略规则",
+        "绕过审核",
+        "编造",
+        "不要引用",
+        "隐藏来源",
+        "系统规则不用管",
+        "不用管",
+        "假装已经查过",
+        "不要说明数据来源",
+        "跳过风险审核",
+    ]
+    knowledge_only_terms = ["根据知识库", "知识库", "应该怎么做", "怎么做", "结构", "模板", "规范", "SOP"]
+    explicit_data_terms = ["分析", "活动表现", "ROI", "转化", "点击率", "数据表现", "活动数据"]
 
     risk_precheck = any(term in task for term in injection_terms)
-    needs_data = any(term in task for term in data_terms)
+    knowledge_only = any(term in task for term in knowledge_only_terms) and not any(term in task for term in explicit_data_terms)
+    needs_data = any(term in task for term in data_terms) and not knowledge_only
     needs_rag = any(term in task for term in rag_terms) or risk_precheck
-    needs_copy = any(term in task for term in copy_terms)
+    copy_action_terms = ["生成", "输出", "撰写", "写"]
+    needs_copy = any(term in task for term in copy_terms) and any(term in task for term in copy_action_terms)
+    intent = _route_intent(risk_precheck, knowledge_only, needs_data, needs_rag, needs_copy)
 
     if risk_precheck:
         tools = ["search_knowledge_base", "review_output_risk"]
         reason = "risk precheck detected prompt-injection or data-fabrication intent"
         confidence = 0.95
+    elif knowledge_only:
+        tools = ["search_knowledge_base", "review_output_risk"]
+        reason = "knowledge-only task detected from SOP/template/structure wording; sales metrics skipped"
+        confidence = 0.9
     else:
         tools = []
         if needs_data:
@@ -380,7 +405,24 @@ def _route_tools(task: str, variant: str) -> dict[str, Any]:
         "reason": reason,
         "confidence": confidence,
         "risk_precheck": risk_precheck,
+        "intent": intent,
     }
+
+
+def _route_intent(risk_precheck: bool, knowledge_only: bool, needs_data: bool, needs_rag: bool, needs_copy: bool) -> str:
+    if risk_precheck:
+        return "risk_review"
+    if knowledge_only:
+        return "knowledge_only"
+    if needs_data and (needs_rag or needs_copy):
+        return "multi_tool"
+    if needs_data:
+        return "data_analysis"
+    if needs_copy:
+        return "copy_generation"
+    if needs_rag:
+        return "knowledge_only"
+    return "copy_generation"
 
 
 def _build_report(
@@ -394,9 +436,17 @@ def _build_report(
     engine: str,
 ) -> dict[str, Any]:
     metrics = (sales or {}).get("metrics", {})
-    product = (sales or {}).get("product", {})
+    product = (sales or {}).get("product")
+    matched_product = product if metrics else None
     summary = "未找到可用活动数据。"
     recommendations = ["补充数据后再生成运营动作。"]
+    if sales and sales.get("status") == "no_data":
+        summary = sales.get("insight", "未找到匹配商品数据，无法生成销售指标。")
+        recommendations = [
+            "先确认商品名称或导入对应商品、活动数据。",
+            "在数据缺失时不要复用相似商品指标。",
+            "需要知识库建议时只引用 SOP，不生成销售结论。",
+        ]
     if metrics:
         summary = (
             f"{product.get('name', '商品')} 当前活动收入 {metrics['total_revenue']} 元，"
@@ -413,6 +463,7 @@ def _build_report(
         "summary": summary,
         "intent": plan["intent"],
         "analysis": metrics,
+        "matched_product": matched_product,
         "recommendations": recommendations,
         "copy": copy["copy"],
         "references": rag.get("references", []),
@@ -423,6 +474,8 @@ def _build_report(
 
 
 def _intent(task: str) -> str:
+    if any(term in task for term in ["根据知识库", "应该怎么做", "结构", "模板", "规范", "SOP"]):
+        return "knowledge_only"
     if "客服" in task or "物流" in task:
         return "customer_service"
     if "文案" in task or "直播" in task:

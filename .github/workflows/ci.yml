@@ -17,9 +17,11 @@ jobs:
       - name: Install package
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e .[dev]
+          python -m pip install -r requirements.lock.txt
+          python -m pip install -e . --no-deps
       - name: Run tests
         run: |
           python -m pytest -q
           python -m compileall ecommerce_agent tests
           python -m ecommerce_agent.cli --db :memory: smoke-eval
+          python -m ecommerce_agent.cli --db :memory: eval --variant multi_agent --limit 150

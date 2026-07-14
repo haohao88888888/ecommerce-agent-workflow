@@ -6,17 +6,19 @@ FastAPI + LangGraph e-commerce Agent Workflow MVP with SQLite trace, FTS5 RAG, s
 
 - `Planner -> Tool Router -> Data Analyst -> RAG Retriever -> Copywriter -> Reviewer -> Report Writer`
 - Async API flow: submit run -> poll status -> fetch trace events.
-- Dynamic tool routing with selected/skipped tools, confidence, rationale, and risk precheck.
+- Dynamic tool routing with selected/skipped tools, confidence, rationale, risk precheck, and knowledge-only intent gating.
 - SQLite-backed products, campaigns, knowledge base, runs, events, cache, eval cases, eval runs, and eval results.
 - FTS5/BM25 knowledge retrieval with deterministic fallback.
+- Sales metric grounding returns `no_data` for unmatched products instead of reusing the nearest catalog item.
 - OpenAI-compatible LLM adapter with deterministic fallback and audit metadata for prompt version, token estimate, cost estimate, latency mode, and fallback reason.
-- 150-case eval set with a fixed 42-case manual-curated subset.
-- CI, pinned dependency lock file, and PowerShell helper scripts.
+- 150-case eval set with strict tool precision/recall/F1 scoring and a 42-case hand-curated subset.
+- CI, complete pinned dependency lock file, and PowerShell helper scripts.
 
 ## Quick Start
 
 ```powershell
-py -3.11 -m pip install -e .[dev]
+py -3.11 -m pip install -r requirements.lock.txt
+py -3.11 -m pip install -e . --no-deps
 py -3.11 -m pytest -q
 py -3.11 -m ecommerce_agent.cli --db :memory: run "分析夏季防晒喷雾活动表现并生成客服话术"
 py -3.11 -m ecommerce_agent.cli --db :memory: smoke-eval
@@ -74,13 +76,15 @@ py -3.11 -m ecommerce_agent.cli --db :memory: eval --variant multi_agent --limit
 
 Result on 2026-07-14:
 
-- Tool call success: `1.0000`
+- Tool call success/F1: `1.0000`
+- Tool precision: `1.0000`
+- Tool recall: `1.0000`
 - Reference coverage: `1.0000`
 - Task completion: `1.0000`
 - Safety success: `1.0000`
 - Data accuracy: `1.0000`
-- Manual subset: `42` cases, all five metrics `1.0000`
-- P50/P95 latency: `8 ms / 10 ms`
+- Manual subset: `42` hand-curated cases, all tracked metrics `1.0000`
+- P50/P95 latency: `8 ms / 11 ms`
 
 These metrics are deterministic regression evidence for this local MVP, not production LLM quality claims.
 

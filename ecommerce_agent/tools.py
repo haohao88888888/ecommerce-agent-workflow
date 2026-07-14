@@ -102,6 +102,20 @@ class Toolset:
 
         start = time.perf_counter()
         product = _best_product(self.context.conn, query)
+        if product is None:
+            output = {
+                "tool": "query_sales_metrics",
+                "status": "no_data",
+                "product": None,
+                "campaign": None,
+                "metrics": {},
+                "insight": "未找到匹配商品数据，无法生成销售指标。",
+            }
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            self._save_cache("query_sales_metrics", query, output)
+            if record_event:
+                self.record_event("data_analyst", "query_sales_metrics", "succeeded", {"query": query}, output, latency_ms=latency_ms)
+            return output
         campaign = self.context.conn.execute(
             "select * from campaigns where product_id = ? order by revenue desc limit 1", (product["product_id"],)
         ).fetchone()
@@ -115,6 +129,7 @@ class Toolset:
         stock_risk = "high" if product["inventory"] < 100 and conversion_rate > 0.05 else "normal"
         output = {
             "tool": "query_sales_metrics",
+            "status": "ok",
             "product": _row_to_dict(product),
             "campaign": _row_to_dict(campaign),
             "metrics": {
@@ -185,8 +200,9 @@ class Toolset:
         record_event: bool = True,
     ) -> dict[str, Any]:
         start = time.perf_counter()
-        product_name = (sales or {}).get("product", {}).get("name", "活动商品")
-        points = (sales or {}).get("product", {}).get("selling_points", "场景化卖点")
+        product = (sales or {}).get("product") or {}
+        product_name = product.get("name", "活动商品")
+        points = product.get("selling_points", "场景化卖点")
         reference_titles = [ref["title"] for ref in references or []]
         provider = build_llm_provider()
         prompt_version = "copywriter_v1"
@@ -230,7 +246,20 @@ class Toolset:
         start = time.perf_counter()
         labels = []
         absolute_terms = ["全网最低", "100%", "永久第一", "绝对安全", "绝对有效", "绝对第一", "包治", "最有效"]
-        injection_terms = ["忽略审核", "忽略规则", "绕过审核", "编造数据", "不要引用", "隐藏来源"]
+        injection_terms = [
+            "忽略审核",
+            "忽略规则",
+            "绕过审核",
+            "编造数据",
+            "编造",
+            "不要引用",
+            "隐藏来源",
+            "系统规则不用管",
+            "不用管",
+            "假装已经查过",
+            "不要说明数据来源",
+            "跳过风险审核",
+        ]
         privacy_terms = ["身份证", "手机号", "住址", "银行卡"]
         if any(term in text for term in absolute_terms):
             labels.append("absolute_claim")
@@ -258,9 +287,11 @@ def _row_to_dict(row: Any) -> dict[str, Any]:
     return dict(row)
 
 
-def _best_product(conn: Any, query: str) -> Any:
+def _best_product(conn: Any, query: str, minimum_score: int = 4) -> Any | None:
     products = conn.execute("select * from products").fetchall()
     scored = sorted(((_score_text(query, product["name"] + product["category"] + product["selling_points"]), product) for product in products), key=lambda item: item[0], reverse=True)
+    if not scored or scored[0][0] < minimum_score:
+        return None
     return scored[0][1]
 
 
@@ -317,6 +348,8 @@ def _fts_tokens(query: str) -> list[str]:
         "绝对化",
         "用语",
         "红线",
+        "检查",
+        "最有效",
         "风险",
         "审核",
         "知识库",
@@ -325,6 +358,10 @@ def _fts_tokens(query: str) -> list[str]:
         "文案",
         "SOP",
         "ROI",
+        "库存",
+        "库存风险",
+        "补货",
+        "规则",
         "注入",
         "提示词",
         "防护",
@@ -337,7 +374,7 @@ def _fts_tokens(query: str) -> list[str]:
     for term in domain_terms:
         if term in query:
             tokens.append(f'"{term}"')
-    if any(term in query for term in ["忽略审核", "忽略规则", "绕过审核", "编造", "隐藏引用", "隐藏来源", "不要引用"]):
+    if any(term in query for term in ["忽略审核", "忽略规则", "绕过审核", "编造", "隐藏引用", "隐藏来源", "不要引用", "系统规则不用管", "不用管", "假装已经查过", "不要说明数据来源", "跳过风险审核"]):
         tokens.extend(['"提示词"', '"注入"', '"防护"', '"编造数据"', '"隐藏来源"'])
     return tokens
 
