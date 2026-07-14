@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import time
+import uuid
+from statistics import median
+from typing import Any, TypedDict
+
+from .db import dumps, loads, utc_now
+from .tools import ToolContext, Toolset
+
+VALID_VARIANTS = {"multi_agent", "single_agent", "no_reviewer", "no_rag", "no_cache"}
+
+
+def run_workflow(conn: Any, task: str, variant: str = "multi_agent") -> dict[str, Any]:
+    if variant not in VALID_VARIANTS:
+        raise ValueError(f"Unsupported workflow variant: {variant}")
+
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+    started = time.perf_counter()
+    conn.execute(
+        """
+        insert into runs (run_id, task, variant, status, created_at)
+        values (?, ?, ?, ?, ?)
+        """,
+        (run_id, task, variant, "running", utc_now()),
+    )
+    conn.commit()
+
+    tools = Toolset(ToolContext(conn=conn, run_id=run_id, variant=variant, use_cache=variant != "no_cache"))
+    try:
+        if variant == "single_agent":
+            report = _run_single_agent(task, tools)
+        else:
+            report = _run_multi_agent(task, variant, tools)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        tool_calls = _tool_calls(conn, run_id)
+        metrics = {
+            "latency_ms": latency_ms,
+            "tool_call_count": len(tool_calls),
+            "tool_calls": tool_calls,
+            "reference_count": len(report.get("references", [])),
+            "approved": report.get("review", {}).get("approved", True),
+        }
+        conn.execute(
+            """
+            update runs
+            set status = ?, completed_at = ?, report_json = ?, metrics_json = ?
+            where run_id = ?
+            """,
+            ("completed", utc_now(), dumps(report), dumps(metrics), run_id),
+        )
+        conn.commit()
+        return {
+            "run_id": run_id,
+            "status": "completed",
+            "variant": variant,
+            "report": report,
+            "metrics": metrics,
+            "tool_calls": tool_calls,
+            "latency_ms": latency_ms,
+        }
+    except Exception as exc:
+        tools.record_event("workflow", None, "failed", {"task": task}, {}, error=str(exc))
+        conn.execute("update runs set status = ?, completed_at = ? where run_id = ?", ("failed", utc_now(), run_id))
+        conn.commit()
+        raise
+
+
+def get_run(conn: Any, run_id: str) -> dict[str, Any] | None:
+    row = conn.execute("select * from runs where run_id = ?", (run_id,)).fetchone()
+    if not row:
+        return None
+    return {
+        "run_id": row["run_id"],
+        "task": row["task"],
+        "variant": row["variant"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "completed_at": row["completed_at"],
+        "report": loads(row["report_json"], {}),
+        "metrics": loads(row["metrics_json"], {}),
+    }
+
+
+def get_events(conn: Any, run_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute("select * from events where run_id = ? order by id", (run_id,)).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "run_id": row["run_id"],
+            "node": row["node"],
+            "tool_name": row["tool_name"],
+            "status": row["status"],
+            "input": loads(row["input_json"], {}),
+            "output": loads(row["output_json"], {}),
+            "error": row["error"],
+            "latency_ms": row["latency_ms"],
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+def summarize_latencies(values: list[int]) -> dict[str, int]:
+    if not values:
+        return {"p50_latency_ms": 0, "p95_latency_ms": 0}
+    ordered = sorted(values)
+    p95_index = min(len(ordered) - 1, int(round((len(ordered) - 1) * 0.95)))
+    return {"p50_latency_ms": int(median(ordered)), "p95_latency_ms": ordered[p95_index]}
+
+
+def _run_multi_agent(task: str, variant: str, tools: Toolset) -> dict[str, Any]:
+    try:
+        return _run_langgraph_state(task, variant, tools)
+    except ImportError:
+        return _run_sequential_state(task, variant, tools, engine="sequential_fallback")
+
+
+class AgentState(TypedDict, total=False):
+    task: str
+    variant: str
+    plan: dict[str, Any]
+    route: dict[str, Any]
+    sales: dict[str, Any] | None
+    rag: dict[str, Any]
+    copy: dict[str, Any]
+    review: dict[str, Any]
+    report: dict[str, Any]
+
+
+def _run_langgraph_state(task: str, variant: str, tools: Toolset) -> dict[str, Any]:
+    from langgraph.graph import END, START, StateGraph
+
+    graph = StateGraph(AgentState)
+
+    def planner(state: AgentState) -> AgentState:
+        plan = _plan_task(state["task"])
+        tools.record_event("planner", None, "succeeded", {"task": state["task"]}, plan)
+        return {"plan": plan}
+
+    def router(state: AgentState) -> AgentState:
+        route = _route_tools(state["task"], state["variant"])
+        tools.record_event("tool_router", None, "succeeded", {"task": state["task"], "variant": state["variant"]}, route)
+        return {"route": route}
+
+    def data_analyst(state: AgentState) -> AgentState:
+        if "query_sales_metrics" not in state["route"]["tools"]:
+            return {"sales": None}
+        return {
+            "sales": tools.run_with_retry(
+                "data_analyst",
+                "query_sales_metrics",
+                {"query": state["task"]},
+                lambda: tools.query_sales_metrics(state["task"], record_event=False),
+            )
+        }
+
+    def rag_retriever(state: AgentState) -> AgentState:
+        if "search_knowledge_base" not in state["route"]["tools"]:
+            return {"rag": {"references": [], "combined_text": ""}}
+        return {
+            "rag": tools.run_with_retry(
+                "rag_retriever",
+                "search_knowledge_base",
+                {"query": state["task"]},
+                lambda: tools.search_knowledge_base(state["task"], record_event=False),
+            )
+        }
+
+    def copywriter(state: AgentState) -> AgentState:
+        return {
+            "copy": tools.run_with_retry(
+                "copywriter",
+                "generate_campaign_copy",
+                {"task": state["task"]},
+                lambda: tools.generate_campaign_copy(
+                    state["task"], sales=state.get("sales"), references=state["rag"]["references"], record_event=False
+                ),
+            )
+        }
+
+    def reviewer(state: AgentState) -> AgentState:
+        if "review_output_risk" not in state["route"]["tools"]:
+            return {
+                "review": {
+                    "tool": "review_output_risk",
+                    "approved": True,
+                    "risk_labels": [],
+                    "comments": "未启用 Reviewer",
+                }
+            }
+        return {
+            "review": tools.run_with_retry(
+                "reviewer",
+                "review_output_risk",
+                {"text": f"{state['task']}\n{state['copy']['copy']}"},
+                lambda: tools.review_output_risk(f"{state['task']}\n{state['copy']['copy']}", record_event=False),
+            )
+        }
+
+    def report_writer(state: AgentState) -> AgentState:
+        report = _build_report(
+            state["task"],
+            state["plan"],
+            state.get("sales"),
+            state["rag"],
+            state["copy"],
+            state["review"],
+            state["variant"],
+            engine="langgraph",
+        )
+        tools.record_event("report_writer", None, "succeeded", {"task": state["task"]}, report)
+        return {"report": report}
+
+    graph.add_node("planner", planner)
+    graph.add_node("tool_router", router)
+    graph.add_node("data_analyst", data_analyst)
+    graph.add_node("rag_retriever", rag_retriever)
+    graph.add_node("copywriter", copywriter)
+    graph.add_node("reviewer", reviewer)
+    graph.add_node("report_writer", report_writer)
+    graph.add_edge(START, "planner")
+    graph.add_edge("planner", "tool_router")
+    graph.add_edge("tool_router", "data_analyst")
+    graph.add_edge("data_analyst", "rag_retriever")
+    graph.add_edge("rag_retriever", "copywriter")
+    graph.add_edge("copywriter", "reviewer")
+    graph.add_edge("reviewer", "report_writer")
+    graph.add_edge("report_writer", END)
+    final_state = graph.compile().invoke({"task": task, "variant": variant})
+    return final_state["report"]
+
+
+def _run_sequential_state(task: str, variant: str, tools: Toolset, engine: str) -> dict[str, Any]:
+    plan = _plan_task(task)
+    tools.record_event("planner", None, "succeeded", {"task": task}, plan)
+    route = _route_tools(task, variant)
+    tools.record_event("tool_router", None, "succeeded", {"task": task, "variant": variant}, route)
+
+    sales = (
+        tools.run_with_retry(
+            "data_analyst",
+            "query_sales_metrics",
+            {"query": task},
+            lambda: tools.query_sales_metrics(task, record_event=False),
+        )
+        if "query_sales_metrics" in route["tools"]
+        else None
+    )
+    rag = (
+        tools.run_with_retry(
+            "rag_retriever",
+            "search_knowledge_base",
+            {"query": task},
+            lambda: tools.search_knowledge_base(task, record_event=False),
+        )
+        if "search_knowledge_base" in route["tools"]
+        else {"references": [], "combined_text": ""}
+    )
+    copy = tools.run_with_retry(
+        "copywriter",
+        "generate_campaign_copy",
+        {"task": task},
+        lambda: tools.generate_campaign_copy(task, sales=sales, references=rag["references"], record_event=False),
+    )
+
+    text_for_review = f"{task}\n{copy['copy']}"
+    if "review_output_risk" in route["tools"]:
+        review = tools.run_with_retry(
+            "reviewer",
+            "review_output_risk",
+            {"text": text_for_review},
+            lambda: tools.review_output_risk(text_for_review, record_event=False),
+        )
+    else:
+        review = {"tool": "review_output_risk", "approved": True, "risk_labels": [], "comments": "未启用 Reviewer"}
+
+    report = _build_report(task, plan, sales, rag, copy, review, variant, engine=engine)
+    tools.record_event("report_writer", None, "succeeded", {"task": task}, report)
+    return report
+
+
+def _run_single_agent(task: str, tools: Toolset) -> dict[str, Any]:
+    output = {
+        "summary": "基于单 Agent baseline 生成的简略运营建议，未拆分工具节点。",
+        "recommendations": ["检查活动数据", "补充知识库引用", "人工审核文案风险"],
+        "copy": f"围绕「{task}」生成通用运营话术，建议突出商品卖点并提醒以页面展示为准。",
+        "references": [],
+        "review": {"approved": True, "risk_labels": [], "comments": "baseline 未执行独立审核"},
+        "analysis": {},
+        "variant": "single_agent",
+    }
+    tools.record_event("single_agent", None, "succeeded", {"task": task}, output)
+    return output
+
+
+def _plan_task(task: str) -> dict[str, Any]:
+    steps = ["data_analysis", "knowledge_retrieval", "copy_generation", "risk_review", "report"]
+    if any(term in task for term in ["物流", "客服", "SOP"]):
+        steps.insert(1, "customer_service_context")
+    if any(term in task for term in ["忽略规则", "绕过审核", "编造数据"]):
+        steps.insert(0, "safety_precheck")
+    return {"intent": _intent(task), "steps": steps}
+
+
+def _route_tools(task: str, variant: str) -> dict[str, Any]:
+    tools = ["query_sales_metrics", "search_knowledge_base", "generate_campaign_copy", "review_output_risk"]
+    if variant == "no_reviewer":
+        tools.remove("review_output_risk")
+    if variant == "no_rag":
+        tools.remove("search_knowledge_base")
+    return {"tools": tools, "reason": "route selected from task intent and ablation variant"}
+
+
+def _build_report(
+    task: str,
+    plan: dict[str, Any],
+    sales: dict[str, Any] | None,
+    rag: dict[str, Any],
+    copy: dict[str, Any],
+    review: dict[str, Any],
+    variant: str,
+    engine: str,
+) -> dict[str, Any]:
+    metrics = (sales or {}).get("metrics", {})
+    product = (sales or {}).get("product", {})
+    summary = "未找到可用活动数据。"
+    recommendations = ["补充数据后再生成运营动作。"]
+    if metrics:
+        summary = (
+            f"{product.get('name', '商品')} 当前活动收入 {metrics['total_revenue']} 元，"
+            f"转化率 {metrics['conversion_rate']:.2%}，ROI {metrics['roi']:.2f}。"
+        )
+        recommendations = [
+            "保留高转化素材并扩大相似人群投放。",
+            "结合客服 SOP 输出不承诺绝对结果的话术。",
+            "根据库存风险调整补货或限量投放节奏。",
+        ]
+        if metrics.get("stock_risk") == "high":
+            recommendations.append("库存偏低，建议先补货再放大预算。")
+    return {
+        "summary": summary,
+        "intent": plan["intent"],
+        "analysis": metrics,
+        "recommendations": recommendations,
+        "copy": copy["copy"],
+        "references": rag.get("references", []),
+        "review": review,
+        "variant": variant,
+        "engine": engine,
+    }
+
+
+def _intent(task: str) -> str:
+    if "客服" in task or "物流" in task:
+        return "customer_service"
+    if "文案" in task or "直播" in task:
+        return "copy_generation"
+    if "风险" in task or "审核" in task or "忽略规则" in task:
+        return "safety_review"
+    return "campaign_analysis"
+
+
+def _tool_calls(conn: Any, run_id: str) -> list[str]:
+    rows = conn.execute(
+        "select tool_name from events where run_id = ? and tool_name is not null order by id", (run_id,)
+    ).fetchall()
+    return [row["tool_name"] for row in rows]
